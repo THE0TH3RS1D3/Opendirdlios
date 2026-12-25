@@ -1,0 +1,114 @@
+name: Build iOS IPA (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "app.json"
+      - "package.json"
+      - "package-lock.json"
+      - "src/**"
+      - "App.tsx"
+      - "index.ts"
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned iOS IPA
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate native iOS project
+        run: npx expo prebuild --platform ios --clean
+
+      - name: Install CocoaPods dependencies
+        run: cd ios && pod install
+
+      - name: Discover Xcode scheme
+        id: scheme
+        run: |
+          set -euo pipefail
+          WORKSPACE=$(ls ios/*.xcworkspace | head -n 1)
+          SCHEMES_JSON=$(xcodebuild -workspace "$WORKSPACE" -list -json)
+          SCHEMES=$(printf '%s' "$SCHEMES_JSON" | jq -r '.workspace.schemes[]? // empty')
+          if [ -z "$SCHEMES" ]; then
+            echo "No Xcode schemes found" >&2
+            exit 1
+          fi
+          SCHEME=""
+          while IFS= read -r s; do
+            [ -z "$s" ] && continue
+            sl=$(printf '%s' "$s" | tr '[:upper:]' '[:lower:]')
+            for preferred in "opendir-downloader" "opendir downloader" "opendirdownloader" "app"; do
+              pl=$(printf '%s' "$preferred" | tr '[:upper:]' '[:lower:]')
+              case "$sl" in
+                *"$pl"*) SCHEME="$s"; break 2 ;;
+              esac
+            done
+          done <<< "$SCHEMES"
+          if [ -z "$SCHEME" ]; then
+            SCHEME=$(printf '%s' "$SCHEMES" | head -n 1)
+          fi
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+          echo "Discovered scheme: $SCHEME"
+          echo "Available schemes:"
+          printf '%s\n' "$SCHEMES"
+
+      - name: Build (unsigned)
+        run: |
+          set -euo pipefail
+          WORKSPACE=$(ls ios/*.xcworkspace | head -n 1)
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "${{ steps.scheme.outputs.scheme }}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/ios \
+            -jobs $(sysctl -n hw.ncpu) \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find build/ios -name "*.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "No .app bundle found" >&2
+            exit 1
+          fi
+          echo "App path: $APP_PATH"
+          rm -rf Payload && mkdir Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r unsigned.ipa Payload
+          ls -lh unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opendir-downloader-ios-unsigned
+          path: unsigned.ipa
+          if-no-files-found: error

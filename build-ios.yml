@@ -1,0 +1,80 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: EAS build profile
+        required: true
+        default: preview
+        type: choice
+        options:
+          - development
+          - preview
+          - production
+      submit:
+        description: Submit the production build to TestFlight
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+    paths:
+      - "app.json"
+      - "eas.json"
+      - "package.json"
+      - "package-lock.json"
+      - "src/**"
+      - "App.tsx"
+      - "index.ts"
+
+concurrency:
+  group: ios-build-${{ github.ref }}-${{ github.event.inputs.profile || 'preview' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: EAS Build iOS (${{ github.event.inputs.profile || 'preview' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Expo and EAS CLI
+        uses: expo/expo-github-action@v9
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build iOS IPA
+        run: eas build --platform ios --profile ${{ github.event.inputs.profile || 'preview' }} --non-interactive --json > build.json
+
+      - name: Download IPA
+        run: |
+          BUILD_ID=$(jq -r 'if type=="array" then .[0].id else .id end' build.json)
+          echo "Build ID: $BUILD_ID"
+          eas build:download --build-id "$BUILD_ID" --non-interactive
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opendir-downloader-ios-${{ github.event.inputs.profile || 'preview' }}
+          path: |
+            *.ipa
+            *.app
+          if-no-files-found: warn
+
+      - name: Submit to TestFlight
+        if: ${{ github.event.inputs.submit == 'true' }}
+        run: eas submit --platform ios --profile production --non-interactive --latest
