@@ -40,6 +40,22 @@ jobs:
           EXPO_NO_DOCTOR: "1"
         run: npx expo prebuild --platform ios --clean
 
+      - name: Pin Node for Xcode script phases
+        run: |
+          set -euo pipefail
+          NODE_BIN=$(command -v node)
+          if [ -z "$NODE_BIN" ]; then
+            echo "node not found on PATH" >&2
+            exit 1
+          fi
+          NODE_DIR=$(dirname "$NODE_BIN")
+          echo "Using node at $NODE_BIN"
+          {
+            echo "export NODE_BINARY=\"$NODE_BIN\""
+            echo "export PATH=\"$NODE_DIR:\$PATH\""
+          } > ios/.xcode.env.local
+          cat ios/.xcode.env.local
+
       - name: Install CocoaPods dependencies
         run: cd ios && pod install
 
