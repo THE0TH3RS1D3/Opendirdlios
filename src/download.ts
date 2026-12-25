@@ -83,7 +83,6 @@ export async function collectFiles(
     }
   }
 
-  // HEAD unknown sizes with concurrency
   const unknown = result.filter((r) => r.size == null);
   if (unknown.length > 0) {
     await runPool(unknown, 4, async (f) => {
@@ -98,13 +97,35 @@ export async function collectFiles(
   return result;
 }
 
-// lazy import to avoid circular
 async function ensureDir(dir: Directory) {
   if (dir.exists) return;
   const parent = dir.parentDirectory;
   if (parent && !parent.exists) await ensureDir(parent);
   try {
     dir.create({ idempotent: true });
+  } catch {
+    // ignore
+  }
+}
+
+export function destFileForUrl(url: string): { dir: Directory; file: File } {
+  const { host, segments } = parseUrlPath(url);
+  const safeHost = sanitizePathSegment(host);
+  const safeSegments = segments.map(sanitizePathSegment);
+  const fileName = safeSegments[safeSegments.length - 1] || 'file';
+  const parentSegments = safeSegments.slice(0, -1);
+  const destRoot = new Directory(Paths.document, 'OpenDirDownloads');
+  if (!destRoot.exists) {
+    try { destRoot.create({ idempotent: true }); } catch {}
+  }
+  const dir = new Directory(destRoot, safeHost, ...parentSegments);
+  return { dir, file: new File(dir, fileName) };
+}
+
+export async function deletePartialFile(url: string): Promise<void> {
+  try {
+    const { dir, file } = destFileForUrl(url);
+    if (file.exists) file.delete();
   } catch {
     // ignore
   }
@@ -124,18 +145,12 @@ export async function downloadFilesNative(
   const totalBytes = files.reduce((a, f) => a + (f.size ?? 0), 0);
   let doneFiles = 0;
   let doneBytes = 0;
-  const fileProgress = new Map<string, number>();
 
-  async function downloadOne(f: { url: string; size: number | null }) {
+  for (const f of files) {
     if (signal.aborted) throw new Error('aborted');
-    const { host, segments } = parseUrlPath(f.url);
-    const safeHost = sanitizePathSegment(host);
-    const safeSegments = segments.map(sanitizePathSegment);
-    const fileName = safeSegments[safeSegments.length - 1] || 'file';
-    const parentSegments = safeSegments.slice(0, -1);
-    const dir = new Directory(destRoot, safeHost, ...parentSegments);
+
+    const { dir, file: destFile } = destFileForUrl(f.url);
     await ensureDir(dir);
-    const destFile = new File(dir, fileName);
 
     onProgress({
       phase: 'download',
@@ -150,31 +165,19 @@ export async function downloadFilesNative(
       idempotent: true,
       signal,
       onProgress: (p) => {
-        const prev = fileProgress.get(f.url) ?? 0;
-        fileProgress.set(f.url, p.bytesWritten);
-        // recompute aggregate
-        let agg = 0;
-        for (const v of fileProgress.values()) agg += v;
-        // add completed files' full sizes? We track only current file in map; remove on complete.
-        // Simpler: doneBytes = completed full sizes + current file progress
-        // We'll handle completion below; here just update current file's contribution via map for in-flight.
-        // To avoid double counting, keep map only for in-flight files.
-        const currentAgg = agg + doneBytes - (fileProgress.get(f.url) ?? 0) + (fileProgress.get(f.url) ?? 0);
-        // Actually: doneBytes already includes completed files fully. In-flight contribution = p.bytesWritten.
-        // So total = doneBytes (completed) + p.bytesWritten (this file). Use that.
         onProgress({
           phase: 'download',
           doneFiles,
           totalFiles,
-          doneBytes: doneBytes + p.bytesWritten,
+          doneBytes: doneBytes + (p.bytesWritten ?? 0),
           totalBytes,
           current: f.url,
         });
       },
     });
 
-    // completed
-    fileProgress.delete(f.url);
+    if (signal.aborted) throw new Error('aborted');
+
     doneFiles += 1;
     doneBytes += f.size ?? 0;
     onProgress({
@@ -186,18 +189,6 @@ export async function downloadFilesNative(
       current: f.url,
     });
   }
-
-  const concurrency = 3;
-  // pool
-  let i = 0;
-  const workers = Array.from({ length: Math.min(concurrency, files.length) }, async () => {
-    while (true) {
-      const idx = i++;
-      if (idx >= files.length) break;
-      await downloadOne(files[idx]);
-    }
-  });
-  await Promise.all(workers);
 
   return { savedTo: destRoot.uri, count: doneFiles, bytes: doneBytes };
 }
@@ -232,11 +223,11 @@ export async function downloadFilesWeb(
       doneFiles += 1;
       doneBytes += f.size ?? blob.size;
     } catch (e) {
-      // count as attempted but not downloaded
+      if (signal.aborted) throw new Error('aborted');
       doneFiles += 1;
     }
     onProgress({ phase: 'download', doneFiles, totalFiles, doneBytes, totalBytes, current: f.url });
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 150));
   }
 
   return { savedTo: 'Downloads (browser)', count: doneFiles, bytes: doneBytes };
