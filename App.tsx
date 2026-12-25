@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useCallback, useEffect } from 'react';
 import {
   StyleSheet,
   Text,
@@ -8,19 +8,21 @@ import {
   ScrollView,
   ActivityIndicator,
   SafeAreaView,
-  Platform,
   Alert,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
+import { addNetworkStateListener } from 'expo-network';
 import { parseDirectory, fetchText } from './src/parse';
 import { normalizeDirUrl } from './src/url';
 import { formatBytes } from './src/url';
 import type { Entry, SelItem, SizeCache, ScanProgress, DownloadProgressInfo } from './src/types';
 import { scanSelectedSizes } from './src/scan';
-import { collectFiles, downloadFiles, isWeb } from './src/download';
+import { collectFiles, downloadFiles, isWeb, deletePartialFile } from './src/download';
 
 const MAX_RECENT = 8;
+
+type DlState = 'idle' | 'running' | 'paused' | 'done' | 'cancelled' | 'error';
 
 export default function App() {
   const [view, setView] = useState<'home' | 'browser'>('home');
@@ -35,14 +37,39 @@ export default function App() {
   const [scanning, setScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [scanCapped, setScanCapped] = useState(false);
+
+  // Download state
   const [downloading, setDownloading] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgressInfo | null>(null);
   const [downloadResult, setDownloadResult] = useState<string | null>(null);
+  const [dlState, setDlState] = useState<DlState>('idle');
+  const [dlFiles, setDlFiles] = useState<{ url: string; size: number | null }[]>([]);
+  const [dlRemaining, setDlRemaining] = useState<{ url: string; size: number | null }[]>([]);
+
   const [showOverview, setShowOverview] = useState(false);
   const [recent, setRecent] = useState<string[]>([]);
 
   const scanAbort = useRef<AbortController | null>(null);
   const downloadAbort = useRef<AbortController | null>(null);
+  const pauseRequested = useRef(false);
+  const cancelRequested = useRef(false);
+  const dlDoneFiles = useRef(0);
+  const baseDoneFiles = useRef(0);
+  const baseDoneBytes = useRef(0);
+  const totalBytesAll = useRef(0);
+  const dlFilesRef = useRef<{ url: string; size: number | null }[]>([]);
+
+  // Network listener: auto-pause on connection loss
+  useEffect(() => {
+    const sub = addNetworkStateListener((state) => {
+      const connected = !!state.isConnected && (state.isInternetReachable ?? true);
+      if (!connected && downloadAbort.current && !pauseRequested.current && !cancelRequested.current) {
+        pauseRequested.current = true;
+        try { downloadAbort.current.abort(); } catch {}
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   const mergeMeta = useCallback((list: Entry[]) => {
     setSelectedMeta((prev) => {
@@ -51,7 +78,6 @@ export default function App() {
         if (!next[e.url]) {
           next[e.url] = { url: e.url, name: e.name, kind: e.kind, size: e.size };
         } else {
-          // prefer known size
           if (next[e.url].size == null && e.size != null) next[e.url].size = e.size;
         }
       }
@@ -87,12 +113,10 @@ export default function App() {
   }, [mergeMeta]);
 
   const goUp = useCallback(() => {
-    // navigate to parent directory
     try {
       const u = new URL(currentUrl);
       const parts = u.pathname.split('/').filter(Boolean);
       if (parts.length <= 1) {
-        // root
         u.pathname = '/';
         loadDirectory(u.toString());
         return;
@@ -101,7 +125,6 @@ export default function App() {
       u.pathname = '/' + parts.join('/') + '/';
       loadDirectory(u.toString());
     } catch {
-      // fallback string
       const trimmed = currentUrl.replace(/\/$/, '');
       const idx = trimmed.lastIndexOf('/');
       if (idx > 8) loadDirectory(trimmed.slice(0, idx + 1));
@@ -142,7 +165,6 @@ export default function App() {
     mergeMeta(entries);
   }, [entries, mergeMeta]);
 
-  // effective selected: drop descendants of selected folders
   const effectiveSelectedList = useCallback((): SelItem[] => {
     const urls = Array.from(selected);
     const folderUrls = urls.filter((u) => u.endsWith('/'));
@@ -203,54 +225,166 @@ export default function App() {
     scanAbort.current?.abort();
   }, []);
 
-  const startDownload = useCallback(async () => {
-    if (downloading) return;
+  // ---------- Download orchestration ----------
+  const runBatch = useCallback(async (filesToRun: { url: string; size: number | null }[], ac: AbortController) => {
+    const batchTotalBytes = filesToRun.reduce((a, f) => a + (f.size ?? 0), 0);
+    const baseBytes = totalBytesAll.current - batchTotalBytes;
+    baseDoneFiles.current = dlFilesRef.current.length - filesToRun.length;
+    baseDoneBytes.current = baseBytes;
+    dlDoneFiles.current = 0;
+
+    const progressCb = (info: DownloadProgressInfo) => {
+      dlDoneFiles.current = info.doneFiles;
+      const globalDoneFiles = baseDoneFiles.current + info.doneFiles;
+      const globalDoneBytes = baseDoneBytes.current + info.doneBytes;
+      setDownloadProgress({
+        phase: info.phase,
+        doneFiles: globalDoneFiles,
+        totalFiles: dlFilesRef.current.length,
+        doneBytes: globalDoneBytes,
+        totalBytes: totalBytesAll.current,
+        current: info.current,
+      });
+    };
+
+    await downloadFiles(filesToRun, progressCb, ac.signal);
+  }, []);
+
+  const handleDownloadError = useCallback(async (e: any, filesSnapshot: { url: string; size: number | null }[]) => {
+    if (cancelRequested.current) {
+      setDlRemaining([]);
+      setDlState('cancelled');
+      setDownloadResult('Download cancelled.');
+      return;
+    }
+    // paused (network or manual)
+    const doneInBatch = dlDoneFiles.current;
+    const newRemaining = (dlRemaining.length > 0 ? dlRemaining : filesSnapshot).slice(doneInBatch);
+    // delete partial file of the one in progress
+    if (newRemaining.length > 0) {
+      try { await deletePartialFile(newRemaining[0].url); } catch {}
+    }
+    setDlRemaining(newRemaining);
+    setDlState('paused');
+    if (pauseRequested.current) {
+      // network drop message
+      setDownloadResult('Paused: connection lost. Press Resume when ready.');
+    } else {
+      setDownloadResult('Download paused.');
+    }
+  }, [dlRemaining]);
+
+  const startFreshDownload = useCallback(async () => {
     const eff = effectiveSelectedList();
     if (eff.length === 0) {
       Alert.alert('Nothing selected', 'Select at least one item first.');
       return;
     }
     setDownloading(true);
+    setDlState('running');
     setDownloadResult(null);
-    setDownloadProgress({ phase: 'collect', doneFiles: 0, totalFiles: 0, doneBytes: 0, totalBytes: 0, current: '' });
+    setDlFiles([]);
+    setDlRemaining([]);
+    setDownloadProgress({ phase: 'collect', doneFiles: 0, totalFiles: 0, doneBytes: 0, totalBytes: 0, current: 'Collecting files...' });
+    pauseRequested.current = false;
+    cancelRequested.current = false;
     const ac = new AbortController();
     downloadAbort.current = ac;
+    let collected: { url: string; size: number | null }[] = [];
     try {
-      // collect
-      setDownloadProgress({ phase: 'collect', doneFiles: 0, totalFiles: 0, doneBytes: 0, totalBytes: 0, current: 'Collecting files...' });
-      const files = await collectFiles(
+      collected = await collectFiles(
         eff,
         (info) => setDownloadProgress({ phase: 'collect', doneFiles: info.files, totalFiles: 0, doneBytes: 0, totalBytes: 0, current: info.current }),
         ac.signal,
       );
-      if (files.length === 0) {
+      if (collected.length === 0) {
         Alert.alert('Nothing to download', 'No files found in selection.');
         setDownloading(false);
+        setDlState('idle');
+        downloadAbort.current = null;
         return;
       }
-      const totalBytes = files.reduce((a, f) => a + (f.size ?? 0), 0);
-      setDownloadProgress({ phase: 'download', doneFiles: 0, totalFiles: files.length, doneBytes: 0, totalBytes, current: files[0]?.url || '' });
-      const res = await downloadFiles(
-        files,
-        (info) => setDownloadProgress(info),
-        ac.signal,
-      );
-      setDownloadResult(`Saved ${res.count} file(s) (${formatBytes(res.bytes)}) to ${res.savedTo}`);
+      const totalBytes = collected.reduce((a, f) => a + (f.size ?? 0), 0);
+      totalBytesAll.current = totalBytes;
+      dlFilesRef.current = collected;
+      setDlFiles(collected);
+      setDlRemaining(collected);
+      await runBatch(collected, ac);
+      // success
+      setDlRemaining([]);
+      setDlState('done');
+      setDownloadResult(`Saved ${collected.length} file(s) (${formatBytes(totalBytes)}) to device storage.`);
     } catch (e: any) {
-      if (e?.message !== 'aborted' && e?.name !== 'AbortError') {
-        Alert.alert('Download failed', e?.message || 'Unknown error');
+      if (e?.message === 'aborted' || e?.name === 'AbortError') {
+        await handleDownloadError(e, collected);
       } else {
-        setDownloadResult('Download cancelled.');
+        Alert.alert('Download failed', e?.message || 'Unknown error');
+        setDlState('error');
       }
     } finally {
       setDownloading(false);
       downloadAbort.current = null;
     }
-  }, [effectiveSelectedList]);
+  }, [effectiveSelectedList, runBatch, handleDownloadError]);
+
+  const resumeDownload = useCallback(async () => {
+    if (dlRemaining.length === 0) {
+      // nothing to resume; start fresh
+      startFreshDownload();
+      return;
+    }
+    setDownloading(true);
+    setDlState('running');
+    pauseRequested.current = false;
+    cancelRequested.current = false;
+    const ac = new AbortController();
+    downloadAbort.current = ac;
+    const filesToRun = [...dlRemaining];
+    try {
+      await runBatch(filesToRun, ac);
+      // success: remove completed
+      setDlRemaining([]);
+      setDlState('done');
+      setDownloadResult('Download resumed and completed.');
+    } catch (e: any) {
+      if (e?.message === 'aborted' || e?.name === 'AbortError') {
+        await handleDownloadError(e, filesToRun);
+      } else {
+        Alert.alert('Download failed', e?.message || 'Unknown error');
+        setDlState('error');
+      }
+    } finally {
+      setDownloading(false);
+      downloadAbort.current = null;
+    }
+  }, [dlRemaining, runBatch, handleDownloadError, startFreshDownload]);
+
+  const pauseDownload = useCallback(() => {
+    if (!downloading) return;
+    pauseRequested.current = true;
+    try { downloadAbort.current?.abort(); } catch {}
+  }, [downloading]);
 
   const cancelDownload = useCallback(() => {
-    downloadAbort.current?.abort();
-  }, []);
+    if (!downloading && dlState !== 'paused') return;
+    cancelRequested.current = true;
+    pauseRequested.current = false;
+    try { downloadAbort.current?.abort(); } catch {}
+    // if paused (no active abort), clear
+    if (!downloading) {
+      setDlRemaining([]);
+      setDlState('cancelled');
+      setDownloadResult('Download cancelled.');
+    }
+  }, [downloading, dlState]);
+
+  const handleDownloadPress = useCallback(() => {
+    if (dlState === 'paused') {
+      resumeDownload();
+    } else {
+      startFreshDownload();
+    }
+  }, [dlState, resumeDownload, startFreshDownload]);
 
   const handleOpen = useCallback(() => {
     if (!urlInput.trim()) return;
@@ -258,10 +392,55 @@ export default function App() {
   }, [urlInput, loadDirectory]);
 
   // ---------- HOME VIEW ----------
+  const renderStatusBar = () => {
+    if (dlState !== 'running' && dlState !== 'paused') return null;
+    const prog = downloadProgress;
+    const totalFiles = prog?.totalFiles ?? dlFiles.length;
+    const doneFiles = prog?.doneFiles ?? 0;
+    const totalBytes = prog?.totalBytes ?? totalBytesAll.current;
+    const doneBytes = prog?.doneBytes ?? 0;
+    const pct = totalBytes > 0 ? Math.min(100, (doneBytes / totalBytes) * 100) : 0;
+    return (
+      <View style={styles.statusBar}>
+        <View style={styles.statusBarRow}>
+          <Ionicons name={dlState === 'paused' ? 'pause-circle' : 'download-outline'} size={16} color="#fff" />
+          <Text style={styles.statusBarText} numberOfLines={1}>
+            {dlState === 'paused'
+              ? `Paused • ${doneFiles}/${totalFiles} files`
+              : prog?.phase === 'collect'
+              ? `Collecting... ${prog.doneFiles} files`
+              : `Downloading ${doneFiles}/${totalFiles} • ${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}`}
+          </Text>
+          <View style={styles.statusBarBtns}>
+            {dlState === 'running' && (
+              <Pressable style={styles.statusBarBtn} onPress={pauseDownload}>
+                <Ionicons name="pause" size={14} color="#fff" />
+              </Pressable>
+            )}
+            {dlState === 'paused' && (
+              <Pressable style={styles.statusBarBtn} onPress={resumeDownload}>
+                <Ionicons name="play" size={14} color="#fff" />
+              </Pressable>
+            )}
+            <Pressable style={styles.statusBarBtn} onPress={cancelDownload}>
+              <Ionicons name="close" size={14} color="#fff" />
+            </Pressable>
+          </View>
+        </View>
+        {dlState === 'running' && prog?.phase === 'download' && (
+          <View style={styles.statusBarTrack}>
+            <View style={[styles.statusBarFill, { width: `${pct}%` }]} />
+          </View>
+        )}
+      </View>
+    );
+  };
+
   if (view === 'home') {
     return (
       <SafeAreaView style={styles.container}>
         <StatusBar style="light" />
+        {renderStatusBar()}
         <ScrollView contentContainerStyle={styles.homeContent}>
           <View style={styles.headerRow}>
             <Ionicons name="folder-open" size={28} color="#4DA3FF" />
@@ -308,6 +487,7 @@ export default function App() {
             <Text style={styles.hintText}>• Tap a folder name to open it; tap the checkbox to select.</Text>
             <Text style={styles.hintText}>• "Select all / Clear" selects everything on the current page.</Text>
             <Text style={styles.hintText}>• Use "Calculate sizes" to get a total size overview.</Text>
+            <Text style={styles.hintText}>• Downloads run in the background; progress shows at the top. They pause automatically if the connection drops.</Text>
             {isWeb ? <Text style={styles.hintText}>• Running in browser: downloads save to your Downloads folder.</Text> : <Text style={styles.hintText}>• On iPhone, files save to the Files app (On My iPhone → OpenDir Downloader).</Text>}
           </View>
         </ScrollView>
@@ -319,6 +499,7 @@ export default function App() {
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar style="light" />
+      {renderStatusBar()}
       {/* Top bar */}
       <View style={styles.topBar}>
         <Pressable onPress={() => setView('home')} style={styles.iconBtn}>
@@ -417,7 +598,7 @@ export default function App() {
           <Text style={styles.warnText}>Scan capped at {2000} pages; sizes may be incomplete.</Text>
         )}
 
-        {downloading && downloadProgress && (
+        {dlState === 'running' && downloadProgress && (
           <View style={styles.progressBlock}>
             <Text style={styles.progressText}>
               {downloadProgress.phase === 'collect'
@@ -425,13 +606,10 @@ export default function App() {
                 : `Downloading ${downloadProgress.doneFiles}/${downloadProgress.totalFiles} • ${formatBytes(downloadProgress.doneBytes)} / ${formatBytes(downloadProgress.totalBytes)}`}
             </Text>
             <Text style={styles.progressSub} numberOfLines={1}>{downloadProgress.current}</Text>
-            <Pressable style={styles.cancelBtn} onPress={cancelDownload}>
-              <Text style={styles.cancelBtnText}>Cancel</Text>
-            </Pressable>
           </View>
         )}
 
-        {downloadResult && !downloading && (
+        {downloadResult && dlState !== 'running' && (
           <Text style={styles.resultText}>{downloadResult}</Text>
         )}
 
@@ -446,11 +624,11 @@ export default function App() {
           </Pressable>
           <Pressable
             style={[styles.downloadBtn, (selectedCount === 0 || downloading) && styles.disabledBtn]}
-            onPress={startDownload}
+            onPress={handleDownloadPress}
             disabled={selectedCount === 0 || downloading}
           >
             {downloading ? <ActivityIndicator size="small" color="#fff" /> : <Ionicons name="download-outline" size={18} color="#fff" />}
-            <Text style={styles.downloadBtnText}>Download</Text>
+            <Text style={styles.downloadBtnText}>{dlState === 'paused' ? 'Resume' : 'Download'}</Text>
           </Pressable>
         </View>
 
@@ -545,4 +723,12 @@ const styles = StyleSheet.create({
   overviewTotalLabel: { color: '#E5E7EB', fontWeight: '700' },
   overviewTotalValue: { color: '#4DA3FF', fontWeight: '700' },
   overviewHint: { color: '#6B7280', fontSize: 11, marginTop: 6 },
+  // status bar progress tracker
+  statusBar: { backgroundColor: '#1E3A8A', paddingHorizontal: 12, paddingVertical: 6, gap: 4 },
+  statusBarRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  statusBarText: { flex: 1, color: '#fff', fontSize: 12, fontWeight: '600' },
+  statusBarBtns: { flexDirection: 'row', gap: 6 },
+  statusBarBtn: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: 'rgba(255,255,255,0.15)' },
+  statusBarTrack: { height: 3, backgroundColor: 'rgba(255,255,255,0.2)', borderRadius: 2, overflow: 'hidden' },
+  statusBarFill: { height: 3, backgroundColor: '#60A5FA' },
 });
