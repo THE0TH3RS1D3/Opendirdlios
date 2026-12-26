@@ -1,6 +1,7 @@
 import { Platform } from 'react-native';
 import { Paths, File, Directory } from 'expo-file-system';
-import { parseDirectory, fetchText } from './parse';
+import { parseDirectory, fetchListingHtml } from './parse';
+import { smartFetch } from './net';
 import { parseUrlPath, sanitizePathSegment } from './url';
 import type { SelItem, DownloadProgressInfo } from './types';
 
@@ -8,7 +9,7 @@ export const isWeb = Platform.OS === 'web';
 
 export async function headSize(url: string, signal?: AbortSignal): Promise<number | null> {
   try {
-    const res = await fetch(url, { method: 'HEAD', signal, credentials: 'same-origin' });
+    const res = await smartFetch(url, { method: 'HEAD', signal, credentials: 'same-origin' });
     const cl = res.headers.get('content-length');
     if (cl) {
       const n = parseInt(cl, 10);
@@ -49,7 +50,7 @@ export async function collectFiles(
     onProgress({ current: dirUrl, files: result.length });
     let html: string;
     try {
-      html = await fetchText(dirUrl, signal);
+      html = await fetchListingHtml(dirUrl, signal);
     } catch {
       return;
     }
@@ -207,7 +208,7 @@ export async function downloadFilesWeb(
     if (signal.aborted) throw new Error('aborted');
     onProgress({ phase: 'download', doneFiles, totalFiles, doneBytes, totalBytes, current: f.url });
     try {
-      const res = await fetch(f.url, { signal });
+      const res = await smartFetch(f.url, { signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
       const a = document.createElement('a');

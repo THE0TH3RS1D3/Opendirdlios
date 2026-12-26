@@ -1,4 +1,4 @@
-import { parseDirectory, fetchText } from './parse';
+import { parseDirectory, fetchListingHtml } from './parse';
 import { headSize } from './download';
 import type { SizeCache, ScanProgress } from './types';
 
@@ -24,7 +24,7 @@ export async function scanFolderSize(
 
   let html: string;
   try {
-    html = await fetchText(dirUrl, signal);
+    html = await fetchListingHtml(dirUrl, signal);
   } catch {
     cache[dirUrl] = { bytes: 0, files: 0, complete: true };
     return 0;

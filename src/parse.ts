@@ -1,4 +1,5 @@
 import { resolveUrl, stripQueryHash, originOf, decodeURIComponentSafe } from './url';
+import { smartFetch } from './net';
 import type { Entry } from './types';
 
 function stripTags(s: string): string {
@@ -26,8 +27,24 @@ function parseSizeFromText(text: string, isDir: boolean): number | null {
   t = t.replace(/[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}/g, ' ');
   t = t.replace(/\d{1,2}\/[A-Za-z]{3}\/\d{4}/g, ' ');
   t = t.replace(/\d{4}\/\d{2}\/\d{2}/g, ' ');
+  // Prefer a number with a size unit, e.g. "2.51 MB", "2.5M", "123 bytes".
+  // Works when the size is in its own table cell.
+  const unitRe = /(\d+(?:[.,]\d+)?)\s*(?:([KMGTP])(?:i?B)?|(B|bytes?))\b/gi;
+  let unitMatch: RegExpExecArray | null = null;
+  let um: RegExpExecArray | null;
+  while ((um = unitRe.exec(t)) !== null) unitMatch = um;
+  if (unitMatch) {
+    const num = parseFloat(unitMatch[1].replace(',', '.'));
+    const unit = (unitMatch[2] || 'B').toUpperCase();
+    const mult: Record<string, number> = { B: 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3, T: 1024 ** 4, P: 1024 ** 5 };
+    if (unit in mult) {
+      const val = num * mult[unit];
+      if (isFinite(val)) return Math.round(val);
+    }
+  }
+  // Fallback: a bare number token (some servers print raw byte counts).
   const tokens = t.split(/\s+/).filter(Boolean);
-  const sizeRe = /^(\d+(?:[.,]\d+)?)\s*([KMGTP]?)(i?B)?$/i;
+  const sizeRe = /^\d+$/;
   let found: string | null = null;
   for (const tok of tokens) {
     if (sizeRe.test(tok)) found = tok;
@@ -87,7 +104,7 @@ export function parseDirectory(html: string, baseUrl: string): Entry[] {
 
     // tail text between this anchor and next (or row boundary)
     let tail = html.slice(cur.end, next ? next.start : html.length);
-    const cutMarkers = ['</tr>', '</li>', '</pre>', '</td>', '\n\n'];
+    const cutMarkers = ['</tr>', '</li>', '</pre>', '\n\n'];
     let cutIdx = tail.length;
     for (const mk of cutMarkers) {
       const idx = tail.indexOf(mk);
@@ -114,7 +131,7 @@ export function parseDirectory(html: string, baseUrl: string): Entry[] {
 }
 
 export async function fetchText(url: string, signal?: AbortSignal): Promise<string> {
-  const res = await fetch(url, { signal, credentials: 'same-origin' });
+  const res = await smartFetch(url, { signal, credentials: 'same-origin' });
   if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
   const ct = res.headers.get('content-type') || '';
   // accept html or text
@@ -123,4 +140,22 @@ export async function fetchText(url: string, signal?: AbortSignal): Promise<stri
     // still try; maybe missing content-type
   }
   return text;
+}
+
+/**
+ * Fetches a directory page. Some servers (for example dufs) send a JavaScript
+ * app shell to browsers, and send the plain directory listing only when the
+ * URL has ?noscript. In that case try again with ?noscript added.
+ */
+export async function fetchListingHtml(url: string, signal?: AbortSignal): Promise<string> {
+  const html = await fetchText(url, signal);
+  if (parseDirectory(html, url).length > 0) return html;
+  try {
+    const sep = url.includes('?') ? '&' : '?';
+    const alt = await fetchText(url + sep + 'noscript', signal);
+    if (parseDirectory(alt, url).length > 0) return alt;
+  } catch (e) {
+    if ((e as { name?: string })?.name === 'AbortError' || signal?.aborted) throw e;
+  }
+  return html;
 }
