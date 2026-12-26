@@ -35,6 +35,22 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check app dependencies
+        run: |
+          set -euo pipefail
+          missing=0
+          for pkg in expo expo-file-system expo-network expo-sharing react-native react-native-safe-area-context; do
+            if [ ! -d "node_modules/$pkg" ]; then
+              echo "Missing package: $pkg" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "package.json or package-lock.json in the repo is out of date. Upload both from the latest zip." >&2
+            exit 1
+          fi
+          echo "All app dependencies are installed."
+
       - name: Generate native iOS project
         env:
           EXPO_NO_DOCTOR: "1"
