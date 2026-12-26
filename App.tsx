@@ -13,7 +13,7 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { addNetworkStateListener } from 'expo-network';
-import { parseDirectory, fetchText } from './src/parse';
+import { parseDirectory, fetchListingHtml } from './src/parse';
 import { normalizeDirUrl } from './src/url';
 import { formatBytes } from './src/url';
 import type { Entry, SelItem, SizeCache, ScanProgress, DownloadProgressInfo } from './src/types';
@@ -92,7 +92,7 @@ export default function App() {
     setError(null);
     setEntries([]);
     try {
-      const html = await fetchText(url);
+      const html = await fetchListingHtml(url);
       const parsed = parseDirectory(html, url);
       if (parsed.length === 0) {
         setError('No files or folders found. Is this an open directory?');
